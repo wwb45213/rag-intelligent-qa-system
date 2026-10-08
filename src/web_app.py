@@ -33,23 +33,57 @@ def get_embedding(text):
         print(f"向量生成失败: {e}")
         return None
 
-def split_text(text, chunk_size=500, chunk_overlap=50):
-    """按语义切分文本"""
-    chunks = []
-    sentences = text.split("\n")
-    current_chunk = ""
-    
-    for sentence in sentences:
-        if len(current_chunk) + len(sentence) < chunk_size:
-            current_chunk += sentence + "\n"
-        else:
+def split_text(text, chunk_size=500, chunk_overlap=100):
+    """纯Python递归字符切分,优先按段落、句子、词语切分，保证语义完整"""
+    separators = ["\n\n", "\n", "。", "!", "?", " ", ""]
+
+    def _split_recursive(text, sep_index):
+        # 所有分隔符都用完了，直接按字符硬切
+        if sep_index >= len(separators):
+            chunks = []
+            step = chunk_size - chunk_overlap
+            for i in range(0, len(text), step):
+                chunk = text[i:i+chunk_size].strip()
+                if chunk:
+                    chunks.append(chunk)
+            return chunks
+
+        sep = separators[sep_index]
+        parts = text.split(sep)
+        chunks = []
+        current_chunk = ""
+
+        for part in parts:
+            if not part.strip():
+                continue
+            # 拼接当前块
+            if current_chunk:
+                candidate = current_chunk + sep + part
+            else:
+                candidate = part
+
+            if len(candidate) <= chunk_size:
+                current_chunk = candidate
+            else:
+                # 当前块满了，先存上
+                if current_chunk.strip():
+                    chunks.append(current_chunk.strip())
+                # 单段就超块大小，往下一级更细的分隔符切
+                if len(part) > chunk_size:
+                    sub_chunks = _split_recursive(part, sep_index + 1)
+                    chunks.extend(sub_chunks)
+                    current_chunk = ""
+                else:
+                    # 保留重叠部分，开始新块
+                    overlap_start = max(0, len(current_chunk) - chunk_overlap)
+                    current_chunk = current_chunk[overlap_start:] + sep + part
+
+        if current_chunk.strip():
             chunks.append(current_chunk.strip())
-            current_chunk = sentence[max(0, len(sentence)-chunk_overlap):] + "\n"
-    
-    if current_chunk.strip():
-        chunks.append(current_chunk.strip())
-    
-    return chunks
+        return chunks
+
+    return _split_recursive(text, 0)
+
 
 def build_vector_db():
     """加载知识库并构建向量库"""
@@ -92,20 +126,24 @@ def load_vector_db():
         chunks = f.read().split("\n=====CHUNK=====\n")
     return index, chunks
 
-def search_similar(index, chunks, query, top_k=3):
-    """检索最相似的文本片段"""
+def search_similar(index, chunks, query, top_k=3, threshold=0.8):
+    """检索最相似且高于相似度阈值的文本片段"""
     query_vec = get_embedding(query)
     if not query_vec:
         return []
-    
+
     query_array = np.array([query_vec]).astype("float32")
     distances, indices = index.search(query_array, top_k)
     
+    # FAISS的L2距离转余弦相似度
+    similarities = 1 - distances[0] / 2
+    
     results = []
-    for idx in indices[0]:
-        if idx < len(chunks):
+    for idx, sim in zip(indices[0], similarities):
+        if idx < len(chunks) and sim >= threshold:
             results.append(chunks[idx])
     return results
+
 
 def chat_with_llm(prompt):
     """调用大模型生成回答"""
@@ -134,15 +172,18 @@ def rag_answer(question):
     
     # 拼接提示词
     context = "\n\n".join(related_docs)
-    prompt = f"""你是基于文档内容的智能问答助手，请严格根据下面的上下文内容回答用户的问题。
-如果上下文里没有相关答案，请回答“抱歉，知识库中没有找到相关内容”。
+    prompt = f"""你是一个严格基于知识库的问答助手，必须完全依据下方的参考资料回答用户问题。
+规则：
+1. 答案只能从参考资料中提取，绝对不允许使用你自身的知识进行补充、编造或推理。
+2. 如果参考资料为空，或者没有与问题相关的内容，直接回复“抱歉，知识库中没有找到相关内容。”
+3. 回答要简洁准确，不要重复资料里的无关信息。
 
-上下文：
+参考资料：
 {context}
 
 用户问题：{question}
-
 回答："""
+
     
     # 生成回答
     answer = chat_with_llm(prompt)

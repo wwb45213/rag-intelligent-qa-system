@@ -1,6 +1,7 @@
 import requests
 import os
 import numpy as np
+from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 # 国产大模型API配置（兼容OpenAI格式，可替换为通义千问、智谱、DeepSeek等）
 API_KEY = os.getenv("AI_API_KEY", "0f05e784c6ab4da597d7cb9a560bb0e1.lyW46nMiYaLH96Tu")
@@ -27,31 +28,42 @@ def get_embedding(text):
         print(f"向量化出错：{str(e)}")
         return None
 def load_knowledge_base(file_path):
-    """读取本地txt文档，按行切分成知识块，并全部转成向量保存"""
+    """读取本地txt文档，用递归字符切分器切成知识块，并全部转成向量保存"""
     with open(file_path, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f.readlines() if line.strip()]
-    
-    chunks = []
+        full_text = f.read()
+
+    # 递归字符切分：优先按段落、句子、词语切分，保证语义完整
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=100,
+        separators=["\n\n", "\n", "。", "！", "？", " ", ""]
+    )
+    chunks = text_splitter.split_text(full_text)
+
     embeddings = []
-    for line in lines:
-        vec = get_embedding(line)
+    for chunk in chunks:
+        vec = get_embedding(chunk)
         if vec:
-            chunks.append(line)
             embeddings.append(vec)
     return chunks, np.array(embeddings)
 
-def retrieve_relevant_chunks(query, chunks, embeddings, top_k=2):
-    """计算问题与知识库的语义相似度，返回最相关的top_k个片段"""
+def retrieve_relevant_chunks(query, chunks, embeddings, top_k=3, threshold=0.8):
+    """计算问题与知识库的语义相似度，返回最相关且高于阈值的片段"""
     query_vec = get_embedding(query)
     if not query_vec:
         return []
-    
+
     # 计算余弦相似度
     query_vec = np.array(query_vec)
     similarities = np.dot(embeddings, query_vec) / (np.linalg.norm(embeddings, axis=1) * np.linalg.norm(query_vec))
+
+    # 只保留高于阈值的片段
+    valid_indices = np.where(similarities >= threshold)[0]
+    if len(valid_indices) == 0:
+        return []
     
-    # 取相似度最高的top_k条
-    top_indices = similarities.argsort()[-top_k:][::-1]
+    # 从符合条件的里面取相似度最高的top_k条
+    top_indices = valid_indices[np.argsort(similarities[valid_indices])[-top_k:][::-1]]
     return [chunks[i] for i in top_indices]
 
 def chat_with_ai(prompt):
