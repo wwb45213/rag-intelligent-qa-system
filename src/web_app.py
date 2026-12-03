@@ -3,9 +3,19 @@ import requests
 import numpy as np
 import faiss
 import os
+from dotenv import load_dotenv
 
 # ========== 配置项（和 main.py 完全一致）==========
-API_KEY = os.getenv("AI_API_KEY", "0f05e784c6ab4da597d7cb9a560bb0e1.lyW46nMiYaLH96Tu")
+# 只从项目根目录的 .env / 环境变量读取密钥，源码中不再保存任何密钥
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+API_KEY = os.getenv("AI_API_KEY")
+if not API_KEY:
+    raise RuntimeError(
+        "未检测到 AI_API_KEY。请在项目根目录创建 .env 文件并写入 "
+        "AI_API_KEY=你的密钥（可参考 .env.example），或通过环境变量注入。"
+    )
 BASE_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 EMBEDDING_URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 EMBEDDING_MODEL = "embedding-3"
@@ -25,8 +35,10 @@ def get_embedding(text):
         "input": text
     }
     try:
-        response = requests.post(EMBEDDING_URL, headers=headers, json=data)
-        response.raise_for_status()
+        response = requests.post(EMBEDDING_URL, headers=headers, json=data, timeout=30)
+        if response.status_code != 200:
+            # 把接口返回的错误码带出来（如 1113 表示账户资源不足），避免只看到 429 而不知原因
+            raise RuntimeError(f"HTTP {response.status_code} {response.text[:300]}")
         result = response.json()
         return result["data"][0]["embedding"]
     except Exception as e:
@@ -104,6 +116,12 @@ def build_vector_db():
             valid_chunks.append(chunk)
     
     # 构建 FAISS 索引
+    if not vectors:
+        raise RuntimeError(
+            f"向量库构建失败：{len(chunks)} 个文本片段全部向量化失败，未得到任何向量。"
+            "请检查 AI_API_KEY 的 embedding 额度"
+            "（智谱错误码 1113 表示账户资源不足）或网络连接。"
+        )
     vector_array = np.array(vectors).astype("float32")
     dimension = vector_array.shape[1]
     index = faiss.IndexFlatL2(dimension)

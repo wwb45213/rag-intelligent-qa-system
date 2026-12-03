@@ -1,10 +1,20 @@
 import requests
 import os
 import numpy as np
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from dotenv import load_dotenv
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+# 只从项目根目录的 .env / 环境变量读取密钥，源码中不再保存任何密钥
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 # 国产大模型API配置（兼容OpenAI格式，可替换为通义千问、智谱、DeepSeek等）
-API_KEY = os.getenv("AI_API_KEY", "0f05e784c6ab4da597d7cb9a560bb0e1.lyW46nMiYaLH96Tu")
+API_KEY = os.getenv("AI_API_KEY")
+if not API_KEY:
+    raise RuntimeError(
+        "未检测到 AI_API_KEY。请在项目根目录创建 .env 文件并写入 "
+        "AI_API_KEY=你的密钥（可参考 .env.example），或通过环境变量注入。"
+    )
 BASE_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 # 嵌入模型接口（用于文本向量化）
 EMBEDDING_URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
@@ -20,32 +30,81 @@ def get_embedding(text):
         "input": text
     }
     try:
-        response = requests.post(EMBEDDING_URL, headers=headers, json=data)
-        response.raise_for_status()
+        response = requests.post(EMBEDDING_URL, headers=headers, json=data, timeout=30)
+        if response.status_code != 200:
+            # 把接口返回的错误码带出来（如 1113 表示账户资源不足），便于定位
+            raise RuntimeError(f"HTTP {response.status_code} {response.text[:300]}")
         result = response.json()
         return result["data"][0]["embedding"]
     except Exception as e:
         print(f"向量化出错：{str(e)}")
         return None
 def load_knowledge_base(file_path):
-    """读取本地txt文档，用递归字符切分器切成知识块，并全部转成向量保存"""
+    """读取本地txt文档,用递归字符切分器切成知识块，并全部转成向量保存"""
     with open(file_path, "r", encoding="utf-8") as f:
         full_text = f.read()
 
     # 递归字符切分：优先按段落、句子、词语切分，保证语义完整
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=100,
-        separators=["\n\n", "\n", "。", "！", "？", " ", ""]
-    )
-    chunks = text_splitter.split_text(full_text)
+    separators = ["\n\n", "\n", "。", "!", "?", " ", ""]
+
+    def _split_recursive(text, sep_index):
+        if sep_index >= len(separators):
+            chunks = []
+            step = 500 - 100
+            for i in range(0, len(text), step):
+                chunk = text[i:i+500].strip()
+                if chunk:
+                    chunks.append(chunk)
+            return chunks
+
+        sep = separators[sep_index]
+        parts = text.split(sep)
+        chunks = []
+        current_chunk = ""
+
+        for part in parts:
+            if not part.strip():
+                continue
+            if current_chunk:
+                candidate = current_chunk + sep + part
+            else:
+                candidate = part
+
+            if len(candidate) <= 500:
+                current_chunk = candidate
+            else:
+                if current_chunk.strip():
+                    chunks.append(current_chunk.strip())
+                if len(part) > 500:
+                    sub_chunks = _split_recursive(part, sep_index + 1)
+                    chunks.extend(sub_chunks)
+                    current_chunk = ""
+                else:
+                    overlap_start = max(0, len(current_chunk) - 100)
+                    current_chunk = current_chunk[overlap_start:] + sep + part
+
+        if current_chunk.strip():
+            chunks.append(current_chunk.strip())
+        return chunks
+
+    chunks = _split_recursive(full_text, 0)
 
     embeddings = []
+    # 只保留成功向量化的片段，保证 chunks 与 embeddings 一一对应
+    valid_chunks = []
     for chunk in chunks:
         vec = get_embedding(chunk)
         if vec:
             embeddings.append(vec)
-    return chunks, np.array(embeddings)
+            valid_chunks.append(chunk)
+
+    if not embeddings:
+        raise RuntimeError(
+            f"知识库加载失败：{len(chunks)} 个文本片段全部向量化失败，未得到任何向量。"
+            "请检查 AI_API_KEY 的 embedding 额度"
+            "（智谱错误码 1113 表示账户资源不足）或网络连接。"
+        )
+    return valid_chunks, np.array(embeddings)
 
 def retrieve_relevant_chunks(query, chunks, embeddings, top_k=3, threshold=0.8):
     """计算问题与知识库的语义相似度，返回最相关且高于阈值的片段"""
@@ -65,6 +124,7 @@ def retrieve_relevant_chunks(query, chunks, embeddings, top_k=3, threshold=0.8):
     # 从符合条件的里面取相似度最高的top_k条
     top_indices = valid_indices[np.argsort(similarities[valid_indices])[-top_k:][::-1]]
     return [chunks[i] for i in top_indices]
+
 
 def chat_with_ai(prompt):
     headers = {
@@ -114,16 +174,17 @@ if __name__ == "__main__":
         context = "\n".join(relevant_chunks)
         history_str = "\n".join(chat_history)
 
-        rag_prompt = f"""你是一个智能问答助手，请结合对话历史和参考资料回答用户问题。
-如果参考资料中没有相关内容，请说明无法回答。
-
-对话历史：
-{history_str}
+        rag_prompt = f"""你是一个严格基于知识库的问答助手，必须完全依据下方的参考资料回答用户问题。
+规则：
+1. 答案只能从参考资料中提取，绝对不允许使用你自身的知识进行补充、编造或推理。
+2. 如果参考资料为空，或者没有与问题相关的内容，直接回复“抱歉，知识库中没有找到相关内容。”
+3. 回答要简洁准确，不要重复资料里的无关信息。
 
 参考资料：
 {context}
 
 用户当前问题：{query}"""
+
 
         # 第三步：调用大模型生成答案
         answer = chat_with_ai(rag_prompt)

@@ -1,5 +1,6 @@
 openai
-langchain
+langchain>=1.0
+langchain-text-splitters>=1.0
 python-dotenv
 requests
 gradio>=4.0
