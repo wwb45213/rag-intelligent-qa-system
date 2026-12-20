@@ -139,3 +139,6 @@ cython_debug/
 
 # 运行期生成的向量索引（可用 python src/main.py 重新构建）
 vector_store/
+
+# DSH 智能体运行期产物
+.dsh-vision-router/
