@@ -1,246 +1,259 @@
-import gradio as gr
-import requests
-import numpy as np
-import faiss
+﻿"""RAG 个人学习助手 · 网页版
+
+四个页面：
+  1. 知识问答 —— 检索本地文档，答案带 [1][2] 引用
+  2. 资料整理 —— 对文档做摘要/提纲/要点/术语表/出题
+  3. 联网检索 —— 走智谱 web_search 查实时信息
+  4. 英语学习 —— 语法讲解、词汇辨析、造句
+"""
 import os
-from dotenv import load_dotenv
 
-# ========== 配置项（和 main.py 完全一致）==========
-# 只从项目根目录的 .env / 环境变量读取密钥，源码中不再保存任何密钥
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+import gradio as gr
 
-API_KEY = os.getenv("AI_API_KEY")
-if not API_KEY:
-    raise RuntimeError(
-        "未检测到 AI_API_KEY。请在项目根目录创建 .env 文件并写入 "
-        "AI_API_KEY=你的密钥（可参考 .env.example），或通过环境变量注入。"
-    )
-BASE_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
-EMBEDDING_URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
-EMBEDDING_MODEL = "embedding-3"
-CHAT_MODEL = "glm-4-flash"
-KNOWLEDGE_FILE = "./src/knowledge.txt"
-VECTOR_INDEX_PATH = "./vector_store/faiss.index"
+import config
+import llm
+import prompts
+import store as store_mod
 
-# ========== 工具函数 ==========
-def get_embedding(text):
-    """调用智谱接口把文本转成向量"""
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {API_KEY}"
-    }
-    data = {
-        "model": EMBEDDING_MODEL,
-        "input": text
-    }
+
+# ---------------- 启动：加载或构建索引 ----------------
+def ensure_index(force=False):
+    if not force and store_mod.store.load():
+        st = store_mod.store.stats()
+        return f"已加载索引：{st['chunks']} 个片段，来自 {len(st['sources'])} 个文件"
     try:
-        response = requests.post(EMBEDDING_URL, headers=headers, json=data, timeout=30)
-        if response.status_code != 200:
-            # 把接口返回的错误码带出来（如 1113 表示账户资源不足），避免只看到 429 而不知原因
-            raise RuntimeError(f"HTTP {response.status_code} {response.text[:300]}")
-        result = response.json()
-        return result["data"][0]["embedding"]
-    except Exception as e:
-        print(f"向量生成失败: {e}")
-        return None
-
-def split_text(text, chunk_size=500, chunk_overlap=100):
-    """纯Python递归字符切分,优先按段落、句子、词语切分，保证语义完整"""
-    separators = ["\n\n", "\n", "。", "!", "?", " ", ""]
-
-    def _split_recursive(text, sep_index):
-        # 所有分隔符都用完了，直接按字符硬切
-        if sep_index >= len(separators):
-            chunks = []
-            step = chunk_size - chunk_overlap
-            for i in range(0, len(text), step):
-                chunk = text[i:i+chunk_size].strip()
-                if chunk:
-                    chunks.append(chunk)
-            return chunks
-
-        sep = separators[sep_index]
-        parts = text.split(sep)
-        chunks = []
-        current_chunk = ""
-
-        for part in parts:
-            if not part.strip():
-                continue
-            # 拼接当前块
-            if current_chunk:
-                candidate = current_chunk + sep + part
-            else:
-                candidate = part
-
-            if len(candidate) <= chunk_size:
-                current_chunk = candidate
-            else:
-                # 当前块满了，先存上
-                if current_chunk.strip():
-                    chunks.append(current_chunk.strip())
-                # 单段就超块大小，往下一级更细的分隔符切
-                if len(part) > chunk_size:
-                    sub_chunks = _split_recursive(part, sep_index + 1)
-                    chunks.extend(sub_chunks)
-                    current_chunk = ""
-                else:
-                    # 保留重叠部分，开始新块
-                    overlap_start = max(0, len(current_chunk) - chunk_overlap)
-                    current_chunk = current_chunk[overlap_start:] + sep + part
-
-        if current_chunk.strip():
-            chunks.append(current_chunk.strip())
-        return chunks
-
-    return _split_recursive(text, 0)
-
-
-def build_vector_db():
-    """加载知识库并构建向量库"""
-    # 读取文档
-    with open(KNOWLEDGE_FILE, "r", encoding="utf-8") as f:
-        text = f.read()
-    
-    # 切分文本
-    chunks = split_text(text)
-    
-    # 生成所有片段的向量
-    vectors = []
-    valid_chunks = []
-    for chunk in chunks:
-        vec = get_embedding(chunk)
-        if vec:
-            vectors.append(vec)
-            valid_chunks.append(chunk)
-    
-    # 构建 FAISS 索引
-    if not vectors:
-        raise RuntimeError(
-            f"向量库构建失败：{len(chunks)} 个文本片段全部向量化失败，未得到任何向量。"
-            "请检查 AI_API_KEY 的 embedding 额度"
-            "（智谱错误码 1113 表示账户资源不足）或网络连接。"
+        result = store_mod.build_index()
+        return (
+            f"已构建索引：{result['chunks']} 个片段（{result['dim']} 维），"
+            f"来自 {len(result['files'])} 个文件"
         )
-    vector_array = np.array(vectors).astype("float32")
-    dimension = vector_array.shape[1]
-    index = faiss.IndexFlatL2(dimension)
-    index.add(vector_array)
-    
-    # 保存索引
-    os.makedirs(os.path.dirname(VECTOR_INDEX_PATH), exist_ok=True)
-    faiss.write_index(index, VECTOR_INDEX_PATH)
-    
-    # 保存文本片段
-    with open("./vector_store/chunks.txt", "w", encoding="utf-8") as f:
-        f.write("\n=====CHUNK=====\n".join(valid_chunks))
-    
-    return index, valid_chunks, f"知识库构建完成，共 {len(valid_chunks)} 个文本片段"
-
-def load_vector_db():
-    """加载本地向量库"""
-    index = faiss.read_index(VECTOR_INDEX_PATH)
-    with open("./vector_store/chunks.txt", "r", encoding="utf-8") as f:
-        chunks = f.read().split("\n=====CHUNK=====\n")
-    return index, chunks
-
-def search_similar(index, chunks, query, top_k=3, threshold=0.8):
-    """检索最相似且高于相似度阈值的文本片段"""
-    query_vec = get_embedding(query)
-    if not query_vec:
-        return []
-
-    query_array = np.array([query_vec]).astype("float32")
-    distances, indices = index.search(query_array, top_k)
-    
-    # FAISS的L2距离转余弦相似度
-    similarities = 1 - distances[0] / 2
-    
-    results = []
-    for idx, sim in zip(indices[0], similarities):
-        if idx < len(chunks) and sim >= threshold:
-            results.append(chunks[idx])
-    return results
-
-
-def chat_with_llm(prompt):
-    """调用大模型生成回答"""
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {API_KEY}"
-    }
-    data = {
-        "model": CHAT_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.2
-    }
-    try:
-        response = requests.post(BASE_URL, headers=headers, json=data)
-        response.raise_for_status()
-        result = response.json()
-        return result["choices"][0]["message"]["content"]
     except Exception as e:
-        return f"调用大模型失败: {e}"
+        return f"索引构建失败：{e}"
 
-# ========== RAG 问答核心 ==========
-def rag_answer(question):
-    """完整 RAG 问答流程"""
-    # 检索相关片段
-    related_docs = search_similar(index, chunks, question)
-    
-    # 拼接提示词
-    context = "\n\n".join(related_docs)
-    prompt = f"""你是一个严格基于知识库的问答助手，必须完全依据下方的参考资料回答用户问题。
-规则：
-1. 答案只能从参考资料中提取，绝对不允许使用你自身的知识进行补充、编造或推理。
-2. 如果参考资料为空，或者没有与问题相关的内容，直接回复“抱歉，知识库中没有找到相关内容。”
-3. 回答要简洁准确，不要重复资料里的无关信息。
 
-参考资料：
-{context}
+INIT_MSG = ensure_index()
 
-用户问题：{question}
-回答："""
 
-    
-    # 生成回答
-    answer = chat_with_llm(prompt)
-    
-    # 格式化原文片段
-    source_text = ""
-    for i, doc in enumerate(related_docs):
-        source_text += f"片段 {i+1}：\n{doc}\n\n"
-    
-    return answer, source_text.strip()
+# ---------------- 1. 知识问答 ----------------
+def answer_question(question, use_web):
+    question = (question or "").strip()
+    if not question:
+        return "请先输入问题。", ""
 
-# ========== 初始化向量库 ==========
-if os.path.exists(VECTOR_INDEX_PATH):
-    index, chunks = load_vector_db()
-    init_msg = "已加载本地向量库"
-else:
-    index, chunks, init_msg = build_vector_db()
+    if not store_mod.store.loaded():
+        return "知识库还没建好，请到「知识库」页点重建索引。", ""
 
-# ========== Gradio 网页界面 ==========
-with gr.Blocks(title="RAG 智能问答系统") as demo:
-    gr.Markdown("# 🤖 RAG 智能问答系统")
-    gr.Markdown("基于检索增强生成技术，结合本地知识库实现精准问答")
-    gr.Markdown(f"✅ {init_msg}")
-    
-    with gr.Row():
-        with gr.Column(scale=2):
-            question_input = gr.Textbox(label="请输入你的问题", placeholder="在这里输入问题...", lines=2)
-            submit_btn = gr.Button("提交问题", variant="primary")
-            
-            answer_output = gr.Textbox(label="AI 回答", lines=8)
-        
-        with gr.Column(scale=1):
-            source_output = gr.Textbox(label="检索到的原文片段", lines=12)
-    
-    submit_btn.click(
-        fn=rag_answer,
-        inputs=question_input,
-        outputs=[answer_output, source_output]
-    )
+    hits = store_mod.store.search(question)
+    context, refs = store_mod.build_citation_block(hits)
+
+    web_block = ""
+    try:
+        if use_web:
+            results = llm.web_search(question)
+            web_block = llm.format_search_results(results)
+    except Exception as e:
+        web_block = f"（联网检索失败：{e}）"
+
+    if not hits and not (use_web and web_block):
+        return "知识库里没有检索到相关内容。可以试着换个说法，或者打开「补充联网检索」。", ""
+
+    try:
+        reply = llm.chat(
+            [{"role": "user", "content": prompts.qa_prompt(question, context, use_web, web_block)}],
+            model=config.CHAT_MODEL,
+            temperature=0.2,
+        )
+    except Exception as e:
+        return f"调用模型失败：{e}", store_mod.format_sources(refs)
+
+    return reply, store_mod.format_sources(refs)
+
+
+# ---------------- 2. 资料整理 ----------------
+def _material_for(topic, max_chars=6000):
+    """取要整理的材料：按主题检索，或按文件名取整篇"""
+    st = store_mod.store.stats()
+    sources = list(st["sources"].keys())
+
+    # 主题命中某个文件名 → 取该文件全部片段
+    for src in sources:
+        if topic and (topic in src or topic in os.path.basename(src)):
+            texts = [r["text"] for r in store_mod.store.records if r["source"] == src]
+            return "\n\n".join(texts)[:max_chars], f"整篇：{src}（{len(texts)} 段）"
+
+    # 否则按语义检索
+    hits = store_mod.store.search(topic or "主要内容", top_k=8, threshold=0.0)
+    if not hits:
+        return "", "没有找到可用于整理的内容"
+    block, _ = store_mod.build_citation_block(hits)
+    return block[:max_chars], f"检索到 {len(hits)} 段相关材料"
+
+
+def organize(task, topic):
+    if not store_mod.store.loaded():
+        return "知识库还没建好，请先到「知识库」页重建索引。"
+
+    material, note = _material_for(topic)
+    if not material:
+        return note
+
+    try:
+        reply = llm.chat(
+            [{"role": "user", "content": prompts.organize_prompt(task, material)}],
+            model=config.CHAT_MODEL,
+            temperature=0.3,
+        )
+    except Exception as e:
+        return f"调用模型失败：{e}"
+
+    return f"{reply}\n\n---\n材料范围：{note}"
+
+
+# ---------------- 3. 联网检索 ----------------
+def search_web(query):
+    query = (query or "").strip()
+    if not query:
+        return "请输入要检索的内容。", ""
+
+    try:
+        results = llm.web_search(query, count=6)
+    except Exception as e:
+        return f"联网检索失败：{e}", ""
+
+    if not results:
+        return "没有检索到结果。", ""
+
+    table = llm.format_search_results(results)
+    try:
+        summary = llm.chat(
+            [{"role": "user", "content": prompts.web_prompt(query, table)}],
+            model=config.CHAT_MODEL,
+            temperature=0.3,
+        )
+    except Exception as e:
+        summary = f"（AI 总结失败：{e}）"
+
+    return summary, table
+
+
+# ---------------- 4. 英语学习 ----------------
+def learn_english(text):
+    text = (text or "").strip()
+    if not text:
+        return "输入一个单词、一个句子或一段话，我来讲解。"
+
+    # 先看本地笔记里有没有相关记录，有就一起给模型参考
+    context = ""
+    if store_mod.store.loaded():
+        hits = store_mod.store.search(text, top_k=2)
+        if hits:
+            context = "\n\n参考我的学习笔记：\n" + store_mod.build_citation_block(hits)[0]
+
+    try:
+        return llm.chat(
+            [{"role": "user", "content": prompts.english_prompt(text) + context}],
+            model=config.CHAT_MODEL,
+            temperature=0.4,
+        )
+    except Exception as e:
+        return f"调用模型失败：{e}"
+
+
+# ---------------- 5. 知识库管理 ----------------
+def kb_status():
+    if not store_mod.store.loaded():
+        return "尚未加载索引。", ""
+    st = store_mod.store.stats()
+    lines = [f"- {src}：{n} 段" for src, n in sorted(st["sources"].items(), key=lambda x: -x[1])]
+    return f"共 {st['chunks']} 个片段，{len(st['sources'])} 个文件", "\n".join(lines)
+
+
+def rebuild():
+    msg = ensure_index(force=True)
+    total, detail = kb_status()
+    return msg, total, detail
+
+
+# ---------------- 界面 ----------------
+def build_ui():
+    with gr.Blocks(title="RAG 个人学习助手") as demo:
+        gr.Markdown("# 📚 RAG 个人学习助手")
+        gr.Markdown(f"文档目录：`{config.DOCS_DIR}`　|　向量模型：{store_mod.emb.backend_name()}　|　对话模型：{config.CHAT_MODEL}")
+        gr.Markdown(f"**{INIT_MSG}**")
+
+        with gr.Tab("知识问答"):
+            with gr.Row():
+                with gr.Column(scale=3):
+                    q = gr.Textbox(label="你的问题", lines=3, placeholder="比如：RAG 的完整流程是什么？")
+                    use_web = gr.Checkbox(label="本地资料不够时，补充联网检索", value=False)
+                    ask_btn = gr.Button("提问", variant="primary")
+                    ans = gr.Markdown(label="回答")
+                with gr.Column(scale=2):
+                    srcs = gr.Textbox(label="引用来源", lines=16)
+
+            ask_btn.click(answer_question, [q, use_web], [ans, srcs])
+            q.submit(answer_question, [q, use_web], [ans, srcs])
+
+        with gr.Tab("资料整理"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    task = gr.Dropdown(
+                        choices=list(prompts.ORGANIZE_TASKS.keys()),
+                        value="摘要", label="整理方式",
+                    )
+                    topic = gr.Textbox(
+                        label="整理哪部分", lines=2,
+                        placeholder="留空=整库摘要；填文件名=整篇整理；填关键词=只整理相关片段",
+                    )
+                    go = gr.Button("开始整理", variant="primary")
+                with gr.Column(scale=2):
+                    out = gr.Markdown(label="整理结果")
+
+            go.click(organize, [task, topic], [out])
+
+        with gr.Tab("联网检索"):
+            with gr.Row():
+                with gr.Column():
+                    wq = gr.Textbox(label="想查什么", lines=2, placeholder="比如：2026 年大学生 AI 竞赛有哪些")
+                    wbtn = gr.Button("搜索并总结", variant="primary")
+                    wsum = gr.Markdown(label="AI 总结")
+                with gr.Column():
+                    wraw = gr.Textbox(label="原始检索结果", lines=18)
+
+            wbtn.click(search_web, [wq], [wsum, wraw])
+            wq.submit(search_web, [wq], [wsum, wraw])
+
+        with gr.Tab("英语学习"):
+            with gr.Row():
+                with gr.Column(scale=2):
+                    etext = gr.Textbox(
+                        label="要学的单词 / 句子 / 段落", lines=4,
+                        placeholder="比如：If I were you, I would accept the offer.",
+                    )
+                    ebtn = gr.Button("讲解", variant="primary")
+                with gr.Column(scale=3):
+                    eout = gr.Markdown(label="讲解")
+
+            ebtn.click(learn_english, [etext], [eout])
+            etext.submit(learn_english, [etext], [eout])
+
+        with gr.Tab("知识库"):
+            gr.Markdown("把 PDF / Word / Markdown / TXT 放进 `docs` 目录，然后点「重建索引」。")
+            bn = gr.Button("重建索引", variant="primary")
+            total_box = gr.Textbox(label="总览", lines=2)
+            detail_box = gr.Textbox(label="各文件片段数", lines=12)
+            log_box = gr.Textbox(label="执行结果", lines=3)
+
+            bn.click(rebuild, [], [log_box, total_box, detail_box])
+            demo.load(kb_status, [], [total_box, detail_box])
+
+        return demo
+
 
 if __name__ == "__main__":
-    demo.launch(share=False)
+    ui = build_ui()
+    ui.launch(
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")),
+        share=False,
+        inbrowser=False,
+    )
