@@ -136,3 +136,6 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# 运行期生成的向量索引（可用 python src/main.py 重新构建）
+vector_store/
